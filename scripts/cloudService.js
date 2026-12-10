@@ -14,7 +14,8 @@ const {
   AZURE_STORAGE_KEY,
   AZURE_UPLOAD_CONTAINER,
 } = require('../constants');
-const { forEach } = require('lodash');
+const { pipeline: streamPipeline } = require('stream/promises');
+const pMap = require('p-map');
 
 const pdfOutputDir = path.join(__dirname, '..', 'output');
 const pdfPath = id => path.join(pdfOutputDir, `${id}.pdf`);
@@ -90,21 +91,26 @@ async function uploadPosterToCloud(filePath) {
   return true;
 }
 
-async function streamToString(readableStream) {
-  return new Promise((resolve, reject) => {
-    let data = '';
-    readableStream.setEncoding('binary');
-    readableStream.on('data', chunk => {
-      data += chunk;
-    });
-    readableStream.on('end', () => {
-      resolve(Buffer.from(data, 'binary'));
-    });
-    readableStream.on('error', reject);
-  });
+// Keep this low: every download holds an HTTP response and a file handle open.
+const DOWNLOAD_CONCURRENCY = 5;
+
+// Streams a blob straight to disk. The file is written under a temporary name and
+// renamed when complete, so an interrupted download never looks like a finished one.
+async function downloadBlobToFile(containerURL, blobName, filePath, aborter) {
+  const blockBlobURL = BlockBlobURL.fromContainerURL(containerURL, blobName);
+  const downloadResponse = await blockBlobURL.download(aborter, 0);
+  const tmpPath = `${filePath}.${process.pid}-${Date.now()}.part`;
+  try {
+    await fs.ensureDir(path.dirname(filePath));
+    await streamPipeline(downloadResponse.readableStreamBody, fs.createWriteStream(tmpPath));
+    await fs.move(tmpPath, filePath, { overwrite: true });
+  } catch (err) {
+    await fs.remove(tmpPath);
+    throw err;
+  }
 }
 
-async function downloadPostersFromCloud(posterIds, spreadSheetIds) {
+async function downloadPostersFromCloud(posterIds, spreadSheetIds = []) {
   const account = AZURE_STORAGE_ACCOUNT;
   const accountKey = AZURE_STORAGE_KEY;
   const containerName = AZURE_UPLOAD_CONTAINER;
@@ -115,56 +121,33 @@ async function downloadPostersFromCloud(posterIds, spreadSheetIds) {
   const aborter = Aborter.timeout(5 * 60000);
 
   const containerURL = ContainerURL.fromServiceURL(serviceURL, containerName);
-  const posterPromises = [];
-  const downloadedPosterIds = [];
 
-  posterIds.forEach(id => {
-    const createPromise = async () => {
-      const pdfFilePath = pdfPath(id);
+  const files = [
+    ...posterIds.map(id => ({ id, filePath: pdfPath(id), blobName: `${id}.pdf` })),
+    ...spreadSheetIds.map(id => ({ id, filePath: csvPath(id), blobName: `${id}.csv` })),
+  ];
 
-      if (await fs.pathExists(pdfFilePath)) {
+  // Results keep the input order. Failed downloads are null and filtered out.
+  const results = await pMap(
+    files,
+    async ({ id, filePath, blobName }) => {
+      if (await fs.pathExists(filePath)) {
         console.log(`Poster "${id}" already exists locally. Skipping download.`);
-        downloadedPosterIds.push(id);
-        return;
+        return id;
       }
       try {
-        const blockBlobURL = BlockBlobURL.fromContainerURL(containerURL, `${id}.pdf`);
-        const downloadResponse = await blockBlobURL.download(aborter, 0);
-        const content = await streamToString(downloadResponse.readableStreamBody);
-        await fs.outputFile(pdfPath(id), content);
-        downloadedPosterIds.push(id);
+        await downloadBlobToFile(containerURL, blobName, filePath, aborter);
+        return id;
       } catch (err) {
-        console.log(`Something went wrong downloading blob ${id}.`);
+        console.log(`Something went wrong downloading blob ${blobName}.`);
+        console.error(err);
+        return null;
       }
-    };
+    },
+    { concurrency: DOWNLOAD_CONCURRENCY },
+  );
 
-    posterPromises.push(createPromise());
-  });
-
-  if (spreadSheetIds) {
-    forEach(spreadSheetIds, id => {
-      const createCsvPromise = async () => {
-        if (await fs.pathExists(csvPath(id))) {
-          console.log(`Poster "${id}" already exists locally. Skipping download.`);
-          downloadedPosterIds.push(id);
-          return;
-        }
-
-        try {
-          const blockBlobURL = BlockBlobURL.fromContainerURL(containerURL, `${id}.csv`);
-          const downloadResponse = await blockBlobURL.download(aborter, 0);
-          const content = await streamToString(downloadResponse.readableStreamBody);
-          await fs.outputFile(csvPath(id), content);
-          downloadedPosterIds.push(id);
-        } catch (err) {
-          console.log(err);
-          console.log(`Something went wrong downloading blob ${id}.csv`);
-        }
-      };
-      posterPromises.push(createCsvPromise());
-    });
-  }
-  await Promise.all(posterPromises);
+  const downloadedPosterIds = results.filter(id => id !== null);
   console.log(`Posters downloaded: ${downloadedPosterIds.length}.`);
 
   return downloadedPosterIds;
