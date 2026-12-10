@@ -91,8 +91,8 @@ async function uploadPosterToCloud(filePath) {
   return true;
 }
 
-// Keep this low: every download holds an HTTP response and a file handle open.
-const DOWNLOAD_CONCURRENCY = 5;
+// Each download streams to disk, so this only bounds open connections and file handles.
+const DOWNLOAD_CONCURRENCY = 20;
 
 // Streams a blob straight to disk. The file is written under a temporary name and
 // renamed when complete, so an interrupted download never looks like a finished one.
