@@ -19,6 +19,6 @@ jobs:
     secrets: inherit  # zizmor: ignore[secrets-inherit] shared workflow declares no secrets: block
     with:
       checkAndTestOutsideDocker: true
-      performRelease: false
+      performRelease: true
       checkAndTestInsideDocker: false
       lintBlocking: true
