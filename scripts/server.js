@@ -43,6 +43,16 @@ const {
 const { downloadPostersFromCloud } = require('./cloudService');
 const { forEach } = require('lodash');
 
+// Streams a file to the response and deletes it once the stream has closed.
+// Deleting right after creating the stream could unlink the file before it was opened.
+const streamAndRemove = filename => {
+  const stream = fs.createReadStream(filename);
+  stream.on('close', () => {
+    fs.remove(filename).catch(err => console.error(`Removing ${filename} failed.`, err));
+  });
+  return stream;
+};
+
 const PORT = 4000;
 
 const RENDER_URL_COMPONENTS = {
@@ -392,27 +402,24 @@ async function main() {
       filename = csvPath(id);
       ctx.type = 'text/csv';
       ctx.set('Content-Disposition', `attachment; filename="Kilvitysohje-${id}.csv"`);
-      ctx.body = fs.createReadStream(filename);
+      ctx.body = streamAndRemove(filename);
     } else if (component === 'StopRoutePlate' && props.downloadSummary) {
       filename = csvPath(`summary-${id}`);
       ctx.type = 'text/csv';
       ctx.set('Content-Disposition', `attachment; filename="Yhteenveto-${id}.csv"`);
-      ctx.body = fs.createReadStream(filename);
+      ctx.body = streamAndRemove(filename);
     } else {
+      let pdfStream;
       try {
-        filename = await fileHandler.concatenate(downloadedPosterIds, `${component}-${id}`);
-        await fileHandler.removeFiles(downloadedPosterIds);
+        pdfStream = await fileHandler.concatenate(downloadedPosterIds);
       } catch (err) {
         ctx.throw(500, err.message || 'PDF concatenation failed.');
       }
 
-      console.log('PDF concatenation succeeded.');
-
       ctx.type = 'application/pdf';
       ctx.set('Content-Disposition', `attachment; filename="${component}-${id}.pdf"`);
-      ctx.body = fs.createReadStream(filename);
+      ctx.body = pdfStream;
     }
-    await fs.remove(filename);
   });
 
   router.get('/downloadBuild/:id', async ctx => {
@@ -429,7 +436,6 @@ async function main() {
       build = await getBuild({ id });
     }
 
-    let filename;
     let orderedPosters = build.posters.sort((a, b) => (a.order > b.order ? 1 : -1));
     const slicedPosters = orderedPosters.slice(first, last);
     const posterIds = slicedPosters
@@ -464,11 +470,7 @@ async function main() {
         orderedPosters = [...coverPage, ...orderBy(remainingPages, 'order', 'asc')];
       }
 
-      filename = await fileHandler.concatenate(
-        orderedPosters.map(poster => poster.id),
-        parsedTitle,
-      );
-      await fileHandler.removeFiles(downloadedPosterIds);
+      const pdfStream = await fileHandler.concatenate(orderedPosters.map(poster => poster.id));
 
       if (printCoverPage) {
         removeCoverPages(orderedPosters);
@@ -476,8 +478,7 @@ async function main() {
 
       ctx.type = 'application/pdf';
       ctx.set('Content-Disposition', `attachment; filename="${parsedTitle}-${id}.pdf"`);
-      ctx.body = fs.createReadStream(filename);
-      await fs.remove(filename);
+      ctx.body = pdfStream;
     } catch (err) {
       ctx.throw(500, err.message || 'PDF concatenation failed.');
     }
